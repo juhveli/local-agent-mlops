@@ -24,7 +24,7 @@ class PDFIngestor:
         self.vision_model = os.getenv("VISION_MODEL_NAME", "qwen3-vl")
 
     @tracer.start_as_current_span("process_pdf")
-    def process(self, file_bytes: bytes, filename: str) -> int:
+    def process(self, file_bytes: bytes, filename: str, workspace_id: str = "default") -> int:
         """
         Process a PDF file and return the number of chunks ingested.
         Blocking method - run in threadpool if calling from async context.
@@ -68,7 +68,7 @@ class PDFIngestor:
             # Use hash of content + filename as ID to allow re-ingestion updates
             doc_id = f"{filename}_{i}"
 
-            self.nornic_client.upsert_knowledge(chunk, embedding, metadata)
+            self.nornic_client.upsert_knowledge(chunk, embedding, metadata, workspace_id=workspace_id)
             count += 1
 
         return count
