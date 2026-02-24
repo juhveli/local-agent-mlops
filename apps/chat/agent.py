@@ -1,9 +1,10 @@
 """
 GraphRAG Chat Agent - Knowledge-grounded conversational AI.
+Upgraded to use True GraphRAG retrieval.
 """
 import os
 import sys
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from opentelemetry import trace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -25,18 +26,18 @@ class ChatAgent:
         self.nornic = NornicClient()
         self.system_prompt = """You are a helpful AI assistant with access to a knowledge base.
 When answering questions, use the provided context from the knowledge base when relevant.
+The context includes direct text chunks and structural relationships from a graph.
 If the context doesn't contain relevant information, you may use your general knowledge but indicate this.
 Be concise and helpful. Format responses in Markdown when appropriate."""
 
     @tracer.start_as_current_span("chat_retrieve_context")
     def _retrieve_context(self, query: str, limit: int = 5, workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Retrieve relevant documents from NornicDB based on the query."""
+        """Retrieve relevant documents from NornicDB using True GraphRAG."""
         span = trace.get_current_span()
         span.set_attribute("chat.query", query)
         span.set_attribute("chat.workspace_id", workspace_id or "default")
 
         if self.nornic.use_fallback:
-            # Fallback: load from JSON file
             import json
             if os.path.exists(self.nornic.fallback_file):
                 with open(self.nornic.fallback_file, "r") as f:
@@ -44,9 +45,10 @@ Be concise and helpful. Format responses in Markdown when appropriate."""
                 return data[:limit]
             return []
 
-        # Embed query and search
+        # Embed query and perform Graph Search
         query_vector = get_embedding(query)
-        results = self.nornic.hybrid_search(query_vector, limit=limit, workspace_id=workspace_id)
+        # Use graph_search for multi-hop context
+        results = self.nornic.graph_search(query_vector, limit=limit, workspace_id=workspace_id or "default")
 
         span.set_attribute("chat.retrieved_count", len(results))
         return results
@@ -71,9 +73,13 @@ Be concise and helpful. Format responses in Markdown when appropriate."""
         if context_docs:
             context_str = "\n\n---\n**Knowledge Base Context:**\n"
             for i, doc in enumerate(context_docs, 1):
-                content = doc.get("content", "")[:500]
-                url = doc.get("url", doc.get("metadata", {}).get("url", ""))
+                content = doc.get("content", "")[:800]
+                struct = doc.get("structural_context", "")
+                url = doc.get("url", "")
+
                 context_str += f"\n[{i}] {content}"
+                if struct:
+                    context_str += f"\n   Graph Context: {struct}"
                 if url:
                     context_str += f"\n   Source: {url}"
             context_str += "\n---\n"
@@ -82,7 +88,7 @@ Be concise and helpful. Format responses in Markdown when appropriate."""
         messages = [{"role": "system", "content": self.system_prompt + context_str}]
         
         # Include last N turns of conversation for memory
-        history_window = self.conversation_history[-10:]  # Keep last 10 messages
+        history_window = self.conversation_history[-10:]
         for msg in history_window:
             messages.append(msg)
         
@@ -98,20 +104,3 @@ Be concise and helpful. Format responses in Markdown when appropriate."""
     def clear_history(self):
         """Clear conversation history."""
         self.conversation_history = []
-
-
-if __name__ == "__main__":
-    # Test the chat agent
-    from core.observability import init_observability
-    init_observability("chat-agent-test")
-
-    agent = ChatAgent()
-
-    # Simulate a conversation
-    print("ChatAgent initialized. Type 'quit' to exit.\n")
-    while True:
-        user_input = input("You: ")
-        if user_input.lower() == "quit":
-            break
-        response = agent.chat(user_input)
-        print(f"\nAssistant: {response}\n")
