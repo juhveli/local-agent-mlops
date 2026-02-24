@@ -29,10 +29,11 @@ If the context doesn't contain relevant information, you may use your general kn
 Be concise and helpful. Format responses in Markdown when appropriate."""
 
     @tracer.start_as_current_span("chat_retrieve_context")
-    def _retrieve_context(self, query: str, limit: int = 5) -> List[Dict[str, Any]]:
+    def _retrieve_context(self, query: str, limit: int = 5, workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """Retrieve relevant documents from NornicDB based on the query."""
         span = trace.get_current_span()
         span.set_attribute("chat.query", query)
+        span.set_attribute("chat.workspace_id", workspace_id or "default")
 
         if self.nornic.use_fallback:
             # Fallback: load from JSON file
@@ -45,24 +46,25 @@ Be concise and helpful. Format responses in Markdown when appropriate."""
 
         # Embed query and search
         query_vector = get_embedding(query)
-        results = self.nornic.hybrid_search(query_vector, limit=limit)
+        results = self.nornic.hybrid_search(query_vector, limit=limit, workspace_id=workspace_id)
 
         span.set_attribute("chat.retrieved_count", len(results))
         return results
 
     @tracer.start_as_current_span("chat_generate")
-    def chat(self, user_message: str) -> str:
+    def chat(self, user_message: str, workspace_id: Optional[str] = None) -> str:
         """
         Process a user message and return an AI response.
         """
         span = trace.get_current_span()
         span.set_attribute("chat.user_message", user_message[:200])
+        span.set_attribute("chat.workspace_id", workspace_id or "default")
         
         # 1. Add user message to history
         self.conversation_history.append({"role": "user", "content": user_message})
         
         # 2. Retrieve relevant context
-        context_docs = self._retrieve_context(user_message)
+        context_docs = self._retrieve_context(user_message, workspace_id=workspace_id)
         
         # 3. Build context string
         context_str = ""

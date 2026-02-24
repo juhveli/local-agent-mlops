@@ -1,6 +1,7 @@
 import sys
 import os
 import asyncio
+import json
 from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from sse_starlette.sse import EventSourceResponse
@@ -17,6 +18,8 @@ from core.nornic_client import NornicClient
 from core.ingestion import PDFIngestor
 
 # TODO: Implement user authentication and session management.
+# TODO: Implement Workspace CRUD endpoints (create/delete/list projects).
+# TODO: Add streaming support for the research synthesis phase.
 
 app = FastAPI(title="Local Agent MLOps API")
 
@@ -48,7 +51,8 @@ async def run_research(request: ResearchRequest):
             max_iterations=request.max_iterations,
             provider=request.provider,
             search_depth=request.search_depth,
-            include_domains=request.include_domains
+            include_domains=request.include_domains,
+            workspace_id=request.workspace_id
         )
         
         # Map raw source dicts to Source model
@@ -65,6 +69,7 @@ async def run_research(request: ResearchRequest):
         return ResearchResponse(
             answer=result["answer"],
             sources=sources_list,
+            visualizations=result.get("visualizations"),
             trace_id="trace-id-placeholder" 
         )
     except Exception as e:
@@ -80,7 +85,7 @@ nornic_client = NornicClient()
 pdf_ingestor = PDFIngestor()
 
 @app.post("/api/upload")
-def upload_file(file: UploadFile = File(...)):
+def upload_file(file: UploadFile = File(...), workspace_id: str = "default"):
     """
     Upload and process a PDF file using Vision LLM.
     """
@@ -96,7 +101,7 @@ def upload_file(file: UploadFile = File(...)):
         if len(contents) > MAX_SIZE:
              raise HTTPException(status_code=400, detail="File too large. Max 2.5MB.")
 
-        chunk_count = pdf_ingestor.process(contents, file.filename)
+        chunk_count = pdf_ingestor.process(contents, file.filename, workspace_id=workspace_id)
         return {"status": "ok", "message": f"Ingested {file.filename}", "chunks": chunk_count}
 
     except Exception as e:
@@ -111,10 +116,10 @@ def chat(request: ChatRequest):
     """
     try:
         # Run in threadpool since chat_agent.chat is synchronous and blocking
-        response = chat_agent.chat(request.message)
+        response = chat_agent.chat(request.message, workspace_id=request.workspace_id)
         return ChatResponse(
             message=response,
-            sources_used=len(chat_agent._retrieve_context(request.message, limit=3))
+            sources_used=len(chat_agent._retrieve_context(request.message, limit=3, workspace_id=request.workspace_id))
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -129,7 +134,7 @@ async def clear_chat():
 
 
 @app.get("/api/memory/graph")
-def get_memory_graph():
+def get_memory_graph(workspace_id: str = "default"):
     """
     Fetch knowledge graph data for visualization.
     Returns nodes and links from NornicDB.
@@ -141,8 +146,7 @@ def get_memory_graph():
         
         if nornic_client.use_fallback:
             # Fallback: Load from JSON file
-            import json
-            if os.path.exists(client.fallback_file):
+            if os.path.exists(nornic_client.fallback_file):
                 with open(client.fallback_file, "r") as f:
                     data = json.load(f)
                 for i, item in enumerate(data):
@@ -153,10 +157,11 @@ def get_memory_graph():
                         "group": 1
                     })
         else:
-            # Query Neo4j for Document nodes
+            # Query Neo4j for Document nodes in specific workspace
             with nornic_client.driver.session() as session:
                 result = session.run(
-                    "MATCH (d:Document) RETURN d.id AS id, d.content AS content, d.url AS url LIMIT 100"
+                    "MATCH (d:Document {workspace_id: $ws}) RETURN d.id AS id, d.content AS content, d.url AS url LIMIT 100",
+                    ws=workspace_id
                 )
                 for i, record in enumerate(result):
                     nodes.append({
@@ -168,7 +173,9 @@ def get_memory_graph():
                 
                 # Query relationships
                 rel_result = session.run(
-                    "MATCH (a:Document)-[r]->(b:Document) RETURN a.id AS source, b.id AS target, type(r) AS type LIMIT 200"
+                    "MATCH (a:Document {workspace_id: $ws})-[r]->(b:Document {workspace_id: $ws}) "
+                    "RETURN a.id AS source, b.id AS target, type(r) AS type LIMIT 200",
+                    ws=workspace_id
                 )
                 for record in rel_result:
                     links.append({
@@ -184,8 +191,12 @@ def get_memory_graph():
         
         if nornic_client.qdrant and not nornic_client.use_fallback:
             try:
+                from qdrant_client.models import Filter, FieldCondition, MatchValue
                 scroll_result = nornic_client.qdrant.scroll(
                     collection_name=research_collection,
+                    scroll_filter=Filter(
+                        must=[FieldCondition(key="workspace_id", match=MatchValue(value=workspace_id))]
+                    ),
                     limit=100,
                     with_payload=True,
                     with_vectors=False

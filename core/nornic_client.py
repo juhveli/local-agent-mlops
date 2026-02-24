@@ -2,7 +2,7 @@ import os
 from typing import List, Dict, Any, Optional
 from neo4j import GraphDatabase
 from qdrant_client import QdrantClient
-from qdrant_client.models import PointStruct, VectorParams, Distance
+from qdrant_client.models import PointStruct, VectorParams, Distance, Filter, FieldCondition, MatchValue
 from dotenv import load_dotenv
 from core.observability import get_tracer
 
@@ -51,14 +51,15 @@ class NornicClient:
             )
 
     @tracer.start_as_current_span("nornic_upsert")
-    def upsert_knowledge(self, content: str, vector: List[float], metadata: Dict[str, Any]):
+    def upsert_knowledge(self, content: str, vector: List[float], metadata: Dict[str, Any], workspace_id: str = "default"):
         """
         Stores content in Qdrant and creates a node in Neo4j (or fallback).
         """
         doc_id = metadata.get("id", str(hash(content)))
+        payload = {"content": content, "workspace_id": workspace_id, **metadata}
         
         if self.use_fallback:
-            self._upsert_fallback(content, metadata)
+            self._upsert_fallback(content, payload)
             return
 
         # 1. Store in Qdrant
@@ -69,17 +70,17 @@ class NornicClient:
                     PointStruct(
                         id=doc_id,
                         vector=vector,
-                        payload={"content": content, **metadata}
+                        payload=payload
                     )
                 ]
             )
         except Exception:
-            self._upsert_fallback(content, metadata)
+            self._upsert_fallback(content, payload)
             return
         
         # 2. Store in Neo4j
         with self.driver.session() as session:
-            session.execute_write(self._create_node, doc_id, content, metadata)
+            session.execute_write(self._create_node, doc_id, content, payload)
 
     def _upsert_fallback(self, content: str, metadata: Dict[str, Any]):
         import json
@@ -98,13 +99,19 @@ class NornicClient:
     def _create_node(tx, doc_id, content, metadata):
         query = (
             "MERGE (d:Document {id: $id}) "
-            "SET d.content = $content, d.url = $url, d.timestamp = timestamp() "
+            "SET d.content = $content, d.url = $url, d.workspace_id = $workspace_id, d.timestamp = timestamp() "
             "RETURN d"
         )
-        tx.run(query, id=doc_id, content=content[:200], url=metadata.get("url", "unknown"))
+        tx.run(
+            query,
+            id=doc_id,
+            content=content[:200],
+            url=metadata.get("url", "unknown"),
+            workspace_id=metadata.get("workspace_id", "default")
+        )
 
     @tracer.start_as_current_span("nornic_query")
-    def hybrid_search(self, vector: List[float], limit: int = 5) -> List[Dict[str, Any]]:
+    def hybrid_search(self, vector: List[float], limit: int = 5, workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """
         Performs vector search in Qdrant. 
         Note: In a full GraphRAG, this would also query Neo4j for related nodes.
@@ -112,11 +119,23 @@ class NornicClient:
         if self.use_fallback or self.qdrant is None:
             return []
 
+        query_filter = None
+        if workspace_id:
+            query_filter = Filter(
+                must=[
+                    FieldCondition(
+                        key="workspace_id",
+                        match=MatchValue(value=workspace_id)
+                    )
+                ]
+            )
+
         try:
             results = self.qdrant.query_points(
                 collection_name=self.collection_name,
                 query=vector,
-                limit=limit
+                limit=limit,
+                query_filter=query_filter
             )
             return [point.payload for point in results.points]
         except Exception as e:

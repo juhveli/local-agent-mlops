@@ -5,6 +5,7 @@ import os
 import sys
 import asyncio
 import hashlib
+import json
 from typing import List, Dict, Any
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -125,7 +126,6 @@ Output ONLY a JSON array of search query strings, nothing else. Example: ["query
         content = response.choices[0].message.content.strip()
         
         # Parse JSON array
-        import json
         try:
             # Clean up potential markdown code blocks
             if "```" in content:
@@ -223,11 +223,12 @@ Output ONLY a JSON array of search query strings, nothing else. Example: ["query
             return []
 
     @tracer.start_as_current_span("store_knowledge")
-    async def store_knowledge(self, content: str, metadata: Dict[str, Any]):
+    async def store_knowledge(self, content: str, metadata: Dict[str, Any], workspace_id: str = "default"):
         """Store in NornicDB (Qdrant) if available."""
         span = trace.get_current_span()
         span.set_attribute("storage.content_length", len(content))
         span.set_attribute("storage.metadata", str(metadata))
+        span.set_attribute("storage.workspace_id", workspace_id)
         
         if not self.qdrant:
             span.set_attribute("storage.status", "skipped_no_client")
@@ -237,9 +238,10 @@ Output ONLY a JSON array of search query strings, nothing else. Example: ["query
             doc_id = hashlib.md5(content.encode()).hexdigest()
             vector = await self.embed(content)
             if vector:
+                payload = {"content": content, "workspace_id": workspace_id, **metadata}
                 await self.qdrant.upsert(
                     collection_name=self.collection,
-                    points=[PointStruct(id=doc_id, vector=vector, payload={"content": content, **metadata})]
+                    points=[PointStruct(id=doc_id, vector=vector, payload=payload)]
                 )
                 span.set_attribute("storage.status", "success")
             else:
@@ -279,7 +281,6 @@ Output JSON: {{"relevant": true/false, "suggestions": ["query1", "query2"]}}"""
         
         content = response.choices[0].message.content.strip()
         
-        import json
         try:
             if "```" in content:
                 content = content.split("```")[1].replace("json", "").strip()
@@ -290,6 +291,87 @@ Output JSON: {{"relevant": true/false, "suggestions": ["query1", "query2"]}}"""
             return relevant, suggestions
         except:
             return True, []  # Assume relevant if parsing fails
+
+    @tracer.start_as_current_span("evaluate_sources")
+    async def evaluate_sources(self, query: str, sources: List[Dict[str, str]]) -> List[Dict[str, Any]]:
+        """Evaluate and rank sources based on academic/market research quality."""
+        if not sources:
+            return []
+
+        source_summaries = "\n".join([f"[{i}] {s.get('title', 'Unknown')} - {s['url']}" for i, s in enumerate(sources)])
+
+        prompt = f"""You are a senior research analyst evaluating sources for a report on: "{query}"
+
+Review the following gathered sources and decide which ones are most authoritative, data-rich, and relevant for high-grade academic or market research.
+
+SOURCES:
+{source_summaries}
+
+Instructions:
+1. Identify the top 5 sources that provide the most objective, detailed, or authoritative information.
+2. For each of these 5, provide a 1-sentence justification of its value.
+
+Output ONLY a JSON array of objects: [{{"id": index, "reason": "why this is good"}}, ...]"""
+
+        try:
+            response = await self.llm.chat.completions.create(
+                model=self.model,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.2
+            )
+            content = response.choices[0].message.content.strip()
+            if "```" in content:
+                content = content.split("```")[1].replace("json", "").strip()
+
+            rankings = json.loads(content)
+            top_sources = []
+            for rank in rankings:
+                idx = rank.get("id")
+                if isinstance(idx, int) and 0 <= idx < len(sources):
+                    source = sources[idx].copy()
+                    source["quality_reason"] = rank.get("reason", "")
+                    top_sources.append(source)
+            return top_sources if top_sources else sources[:5]
+        except Exception as e:
+            print(f"Source evaluation failed: {e}")
+            return sources[:5]
+
+    # TODO: Implement recursive scraping for high-value sources.
+    # TODO: Integrate trafilatura for improved content extraction and noise removal.
+
+    @tracer.start_as_current_span("generate_visualizations")
+    async def generate_visualizations(self, query: str, sources: List[Dict[str, str]]) -> List[Dict[str, Any]]:
+        """Extract quantitative data for chart generation."""
+        context = "\n".join([f"[{i}] {s.get('content', '')[:1000]}" for i, s in enumerate(sources)])
+
+        prompt = f"""You are a data analyst. Given the following research sources about "{query}", extract any quantitative data (numbers, trends, comparisons) that could be visualized in a chart.
+
+SOURCES:
+{context}
+
+Instructions:
+- Look for time-series data, market shares, or comparative metrics.
+- Output a JSON array of chart objects.
+- Each object must have: 'type' (bar, line, or pie), 'title', 'labels' (array), and 'data' (array of numbers).
+
+Example: [{{"type": "bar", "title": "Market Share", "labels": ["A", "B"], "data": [40, 60]}}]
+
+If no suitable data is found, output an empty array [].
+Output ONLY the JSON array."""
+
+        try:
+            response = await self.llm.chat.completions.create(
+                model=self.model,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.1
+            )
+            content = response.choices[0].message.content.strip()
+            if "```" in content:
+                content = content.split("```")[1].replace("json", "").strip()
+
+            return json.loads(content)
+        except:
+            return []
 
     @tracer.start_as_current_span("llm_synthesize")
     async def synthesize(self, query: str, sources: List[Dict[str, str]]) -> str:
@@ -310,9 +392,9 @@ Output JSON: {{"relevant": true/false, "suggestions": ["query1", "query2"]}}"""
         context = "\n---\n".join(context_parts)
         span.set_attribute("llm.context_length", len(context))
         
-        prompt = f"""You are a research assistant synthesizing information from multiple sources.
+        prompt = f"""You are a senior research analyst compiling a high-grade academic/market report.
 
-IMPORTANT: You MUST provide a substantive answer based on the sources. If the sources don't directly answer the query, use related information to provide the best possible answer and note what aspects couldn't be fully addressed.
+IMPORTANT: Your response should be structured, data-driven, and meticulously cited. Use the provided sources to build a comprehensive narrative.
 
 QUERY: {query}
 
@@ -320,10 +402,11 @@ SOURCES:
 {context}
 
 Instructions:
-- Synthesize a comprehensive answer from the sources
-- Cite source numbers when using specific information
-- If the exact topic isn't covered, provide relevant related information
-- Be helpful - find the most relevant angles from what's available
+- Provide a structured response (Executive Summary, Detailed Analysis, Conclusion).
+- Use inline citations like [1], [2] to link claims to sources.
+- Focus on quantitative data, trends, and authoritative statements.
+- If sources conflict, highlight the discrepancy.
+- If information is missing, identify the gap for future research.
 
 ANSWER:"""
 
@@ -342,7 +425,7 @@ ANSWER:"""
         return answer
 
     @tracer.start_as_current_span("deep_research")
-    async def research(self, query: str, max_iterations: int = 3, provider: str = "tavily", search_depth: str = "basic", include_domains: List[str] = []) -> Dict[str, Any]:
+    async def research(self, query: str, max_iterations: int = 3, provider: str = "tavily", search_depth: str = "basic", include_domains: List[str] = [], workspace_id: str = "default") -> Dict[str, Any]:
         """
         Execute iterative deep research:
         1. Decompose query into sub-queries
@@ -413,7 +496,11 @@ ANSWER:"""
                 for src in new_sources:
                     if src.get("content"):
                         store_tasks.append(
-                            self.store_knowledge(src["content"][:5000], {"url": src["url"], "query": query})
+                            self.store_knowledge(
+                                src["content"][:5000],
+                                {"url": src["url"], "query": query},
+                                workspace_id=workspace_id
+                            )
                         )
 
                 if store_tasks:
@@ -447,12 +534,19 @@ ANSWER:"""
                 seen_urls.add(s["url"])
                 unique_sources.append(s)
         
-        final_sources = unique_sources[:8]
+        # Step 5: Enhanced Evaluation
+        final_sources = await self.evaluate_sources(query, unique_sources)
+
+        # Step 6: Generate visualizations
+        visualizations = await self.generate_visualizations(query, final_sources)
+
+        # Step 7: Synthesize answer
         answer = await self.synthesize(query, final_sources)
         
         return {
             "answer": answer,
-            "sources": final_sources
+            "sources": final_sources,
+            "visualizations": visualizations
         }
 
 
