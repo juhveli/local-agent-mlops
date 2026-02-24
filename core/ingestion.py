@@ -1,8 +1,9 @@
 import os
 import fitz  # pymupdf
 import base64
+import json
 from typing import List, Dict, Any
-from core.inference import InferenceClient
+from core.inference import get_shared_inference_client
 from core.embeddings import get_embedding
 from core.nornic_client import NornicClient
 from core.observability import get_tracer
@@ -13,84 +14,90 @@ tracer = get_tracer("ingestion")
 
 class PDFIngestor:
     """
-    Ingests PDF documents by converting pages to images, using a Vision LLM
-    for extraction, and storing chunks in NornicDB.
+    Optimized PDF Ingestor:
+    1. Uses PyMuPDF for direct text and table extraction (fast).
+    2. Identifies and extracts images/charts.
+    3. Uses Vision LLM ONLY to describe extracted images.
+    4. Implements semantic-aware chunking.
     """
 
     def __init__(self):
-        self.inference_client = InferenceClient()
+        self.inference_client = get_shared_inference_client()
         self.nornic_client = NornicClient()
-        # Default to a generic name, user should configure this in .env or via LM Studio alias
         self.vision_model = os.getenv("VISION_MODEL_NAME", "qwen3-vl")
 
     @tracer.start_as_current_span("process_pdf")
     def process(self, file_bytes: bytes, filename: str, workspace_id: str = "default") -> int:
         """
         Process a PDF file and return the number of chunks ingested.
-        Blocking method - run in threadpool if calling from async context.
         """
         span = trace.get_current_span()
         span.set_attribute("ingest.filename", filename)
 
-        # 1. Convert PDF pages to images
-        images_b64 = self._pdf_to_images(file_bytes)
-        span.set_attribute("ingest.page_count", len(images_b64))
+        doc = fitz.open(stream=file_bytes, filetype="pdf")
+        span.set_attribute("ingest.page_count", len(doc))
 
-        all_text = ""
+        all_content_parts = []
 
-        # 2. Extract content using Vision LLM
-        # Optimization: Parallelize extraction to reduce total latency
-        def process_page_wrapper(args):
-            index, img_b64 = args
-            return self._extract_content(img_b64, index + 1)
+        # 1. Parallelize page processing
+        def process_page(page_num):
+            page = doc[page_num]
+            page_text = page.get_text("text") # Extract plain text
+
+            # Find images on page
+            image_descriptions = []
+            image_list = page.get_images(full=True)
+            for img_index, img in enumerate(image_list):
+                try:
+                    xref = img[0]
+                    base_image = doc.extract_image(xref)
+                    image_bytes = base_image["image"]
+                    img_b64 = base64.b64encode(image_bytes).decode("utf-8")
+
+                    description = self._describe_image(img_b64)
+                    image_descriptions.append(f"[Figure/Image Description]: {description}")
+                except Exception as e:
+                    print(f"Error extracting image {img_index} on page {page_num+1}: {e}")
+
+            full_page_content = f"--- Page {page_num+1} ---\n{page_text}"
+            if image_descriptions:
+                full_page_content += "\n" + "\n".join(image_descriptions)
+
+            return full_page_content
 
         with ThreadPoolExecutor(max_workers=5) as executor:
-            # map maintains the order of results corresponding to the input iterator
-            page_texts = list(executor.map(process_page_wrapper, enumerate(images_b64)))
+            page_contents = list(executor.map(process_page, range(len(doc))))
 
-        for i, page_text in enumerate(page_texts):
-            all_text += f"\n\n--- Page {i+1} ---\n\n{page_text}"
+        full_document_text = "\n\n".join(page_contents)
 
-        # 3. Chunk text
-        chunks = self._chunk_text(all_text)
+        # 2. Semantic Chunking
+        chunks = self._semantic_chunk_text(full_document_text)
         span.set_attribute("ingest.chunk_count", len(chunks))
 
-        # 4. Embed and Store
+        # 3. Embed and Store via NornicClient (which now handles Graph relationships)
         count = 0
         for i, chunk in enumerate(chunks):
             embedding = get_embedding(chunk)
             metadata = {
                 "source": filename,
-                "url": f"file://{filename}", # Virtual URL
+                "url": f"file://{filename}",
                 "chunk_index": i,
                 "type": "pdf_ingestion"
             }
-            # Use hash of content + filename as ID to allow re-ingestion updates
-            doc_id = f"{filename}_{i}"
-
+            # NornicClient now performs transactional sync and entity extraction
             self.nornic_client.upsert_knowledge(chunk, embedding, metadata, workspace_id=workspace_id)
             count += 1
 
+        doc.close()
         return count
 
-    def _pdf_to_images(self, file_bytes: bytes) -> List[str]:
-        """Convert PDF bytes to list of base64 PNG strings."""
-        doc = fitz.open(stream=file_bytes, filetype="pdf")
-        images = []
-        for page in doc:
-            pix = page.get_pixmap(dpi=150) # Moderate DPI for balance of quality/size
-            img_bytes = pix.tobytes("png")
-            img_b64 = base64.b64encode(img_bytes).decode("utf-8")
-            images.append(img_b64)
-        return images
-
-    @tracer.start_as_current_span("vision_extract")
-    def _extract_content(self, image_b64: str, page_num: int) -> str:
-        """Send image to Vision LLM to extract text."""
+    @tracer.start_as_current_span("describe_image")
+    def _describe_image(self, image_b64: str) -> str:
+        """Use Vision LLM to describe an image/chart."""
         prompt_content = [
             {
                 "type": "text",
-                "text": "Analyze this image of a document page. Extract all text content verbatim. Represent any tables using Markdown table syntax. Describe any important diagrams or images in detail. Do not add conversational filler."
+                "text": "Describe this image or chart found in a research document. Extract any quantitative data, labels, or key trends shown. Be concise but technical."
             },
             {
                 "type": "image_url",
@@ -103,37 +110,47 @@ class PDFIngestor:
         try:
             content, _ = self.inference_client.chat(
                 prompt=prompt_content,
-                system_prompt="You are a precise document digitization assistant.",
+                system_prompt="You are a research data assistant.",
                 model=self.vision_model
             )
             return content
         except Exception as e:
-            print(f"Error extracting page {page_num}: {e}")
-            return f"[Error extracting page {page_num}]"
+            return f"[Image description unavailable: {e}]"
 
-    def _chunk_text(self, text: str, chunk_size: int = 1000, overlap: int = 100) -> List[str]:
-        """Simple recursive-like chunking strategy."""
+    def _semantic_chunk_text(self, text: str, target_size: int = 1200) -> List[str]:
+        """
+        Simple semantic-aware chunking that respects paragraph and sentence boundaries.
+        """
+        # Split by paragraph first
+        paragraphs = text.split('\n\n')
         chunks = []
-        start = 0
-        text_len = len(text)
+        current_chunk = []
+        current_length = 0
 
-        while start < text_len:
-            end = start + chunk_size
-            if end >= text_len:
-                chunks.append(text[start:])
-                break
+        for p in paragraphs:
+            p = p.strip()
+            if not p: continue
 
-            # Try to find a paragraph break
-            last_newline = text.rfind('\n\n', start, end)
-            if last_newline != -1 and last_newline > start + chunk_size * 0.5:
-                end = last_newline
+            # If a single paragraph is too large, split it by sentences
+            if len(p) > target_size * 1.5:
+                # Basic sentence splitting
+                sentences = p.replace(". ", ".\n").split("\n")
+                for s in sentences:
+                    if current_length + len(s) > target_size and current_chunk:
+                        chunks.append("\n\n".join(current_chunk))
+                        current_chunk = []
+                        current_length = 0
+                    current_chunk.append(s)
+                    current_length += len(s)
             else:
-                # Try sentence break
-                last_period = text.rfind('. ', start, end)
-                if last_period != -1 and last_period > start + chunk_size * 0.5:
-                    end = last_period + 1
+                if current_length + len(p) > target_size and current_chunk:
+                    chunks.append("\n\n".join(current_chunk))
+                    current_chunk = []
+                    current_length = 0
+                current_chunk.append(p)
+                current_length += len(p)
 
-            chunks.append(text[start:end].strip())
-            start = end - overlap
+        if current_chunk:
+            chunks.append("\n\n".join(current_chunk))
 
         return chunks
