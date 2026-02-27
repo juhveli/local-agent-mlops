@@ -84,7 +84,12 @@ class DeepResearchAgent:
         """Decompose a complex query into intent-focused search queries and extract entities."""
         span = trace.get_current_span()
         
-        prompt = f"""You are a research query planner. Decompose the user query into 3-5 focused search queries.
+        prompt = f"""You are an expert research query planner specializing in Scientific and Market Research.
+Decompose the user query into 3-5 high-fidelity search queries.
+
+For Scientific Research: Include queries for methodologies, peer-reviewed results, and contradictory findings.
+For Market Research: Include queries for financial data, competitive landscape, market share, and growth trends.
+
 Identify the core entities (People, Places, Tech, Companies) mentioned.
 
 USER QUERY: {query}
@@ -114,8 +119,17 @@ Output ONLY a JSON object:
         span = trace.get_current_span()
         
         search_query = query
-        if any(word in query.lower() for word in ["research", "study", "paper", "technical"]):
-             search_query += " (filetype:pdf OR research)"
+        site_filters = []
+        # Scientific Augmentation
+        if any(word in query.lower() for word in ["research", "study", "paper", "technical", "methodology", "clinical"]):
+             site_filters.append("(site:arxiv.org OR site:nature.com OR site:scholar.google.com OR site:pubmed.ncbi.nlm.nih.gov OR filetype:pdf)")
+
+        # Market Research Augmentation
+        if any(word in query.lower() for word in ["market", "revenue", "financial", "growth", "competitor", "market share", "sec filing"]):
+             site_filters.append("(site:bloomberg.com OR site:reuters.com OR site:wsj.com OR site:sec.gov OR site:forbes.com)")
+
+        if site_filters:
+            search_query += " " + " OR ".join(site_filters)
 
         results = []
         try:
@@ -137,31 +151,65 @@ Output ONLY a JSON object:
             for res in results:
                 scraping_tasks.append(self._scrape_url(res["url"]))
 
-            scraped_contents = await asyncio.gather(*scraping_tasks)
+            scraped_data = await asyncio.gather(*scraping_tasks)
 
-            for i, content in enumerate(scraped_contents):
+            for i, data in enumerate(scraped_data):
+                content = data.get("content")
                 if content and len(content) > len(results[i]["content"]):
                     results[i]["content"] = content
                     results[i]["scraped"] = True
+                results[i]["links"] = data.get("links", [])
 
             return results[:num_results]
         except Exception as e:
             print(f"Search Error: {e}")
             return []
 
-    async def _scrape_url(self, url: str) -> str:
-        """Use trafilatura to extract clean content from a URL."""
+    async def _scrape_url(self, url: str) -> Dict[str, Any]:
+        """Use trafilatura or PDFIngestor to extract clean content and metadata from a URL."""
         try:
             if url.lower().endswith(".pdf"):
-                return ""
+                try:
+                    resp = await self.http_client.get(url)
+                    if resp.status_code == 200:
+                        # Extract text from PDF using PyMuPDF (via a temporary call or directly if possible)
+                        # For now, we use a simplified version of PDFIngestor logic to get content
+                        import fitz
+                        doc = fitz.open(stream=resp.content, filetype="pdf")
+                        text = ""
+                        for page in doc:
+                            text += page.get_text()
+                        doc.close()
+                        return {"content": text, "links": []}
+                except Exception as e:
+                    print(f"Scrape PDF Error: {e}")
+                return {"content": "", "links": []}
 
             downloaded = await asyncio.to_thread(trafilatura.fetch_url, url)
             if downloaded:
-                result = await asyncio.to_thread(trafilatura.extract, downloaded, include_comments=False, include_tables=True)
-                return result or ""
-            return ""
+                # Extract main content
+                content = await asyncio.to_thread(trafilatura.extract, downloaded, include_comments=False, include_tables=True)
+
+                # Extract links for recursive search
+                links = []
+                try:
+                    # Using trafilatura's internal link extraction if possible or BeautifulSoup
+                    from bs4 import BeautifulSoup
+                    soup = BeautifulSoup(downloaded, "html.parser")
+                    base_url = f"{urlparse(url).scheme}://{urlparse(url).netloc}"
+                    for a in soup.find_all("a", href=True):
+                        link = a["href"]
+                        if link.startswith("/"):
+                            link = base_url + link
+                        if link.startswith("http") and urlparse(link).netloc == urlparse(url).netloc:
+                            links.append(link)
+                except:
+                    pass
+
+                return {"content": content or "", "links": list(set(links))}
+            return {"content": "", "links": []}
         except:
-            return ""
+            return {"content": "", "links": []}
 
     @tracer.start_as_current_span("store_and_chunk")
     async def store_knowledge(self, content: str, metadata: Dict[str, Any], workspace_id: str = "default"):
@@ -201,6 +249,40 @@ Output ONLY a JSON object:
             chunks.append("\n\n".join(current_chunk))
         return chunks
 
+    @tracer.start_as_current_span("critique_sources")
+    async def critique_sources(self, query: str, sources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Evaluate source authority, bias, and relevance. Discard low-quality or spam sources."""
+        if not sources: return []
+
+        source_summaries = "\n".join([f"[{i}] URL: {s['url']} | Title: {s['title']} | Snippet: {s['content'][:300]}" for i, s in enumerate(sources)])
+
+        prompt = f"""You are a skeptical research auditor. Critique the following sources for:
+1. Authority: Is the domain trustworthy (e.g., .gov, .edu, known journals, reputable news)?
+2. Bias: Does the source have an obvious commercial or political agenda?
+3. Relevance: Does it contain actual data or peer-reviewed findings for "{query}"?
+
+Discard 'spam' sources, low-quality blogs, or purely promotional content.
+
+SOURCES:
+{source_summaries}
+
+Return ONLY a JSON array of indices for the HIGH-QUALITY sources that should be kept.
+Example: [0, 2, 5]"""
+
+        try:
+            response = await self.llm.chat.completions.create(
+                model=self.fast_model,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.0
+            )
+            content = self._clean_json(response.choices[0].message.content)
+            indices = json.loads(content)
+            kept_sources = [sources[idx] for idx in indices if isinstance(idx, int) and 0 <= idx < len(sources)]
+            return kept_sources if kept_sources else sources[:5]
+        except Exception as e:
+            print(f"Critique Error: {e}")
+            return sources[:5]
+
     @tracer.start_as_current_span("rerank_context")
     async def rerank(self, query: str, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Use fast model to rerank retrieved graph context."""
@@ -228,19 +310,53 @@ RESULTS:
 
     @tracer.start_as_current_span("fact_sheet_synthesis")
     async def synthesize(self, query: str, sources: List[Dict[str, str]]) -> str:
-        """Two-phase synthesis: Fact Extraction then Narrative Construction."""
+        """Three-phase synthesis: Data Extraction, Contradiction Analysis, and Narrative Construction."""
         if not sources: return "No sources found."
         
-        context = "\n---\n".join([f"[SOURCE {i}] {s['content'][:2000]}" for i, s in enumerate(sources, 1)])
+        context = "\n---\n".join([f"[SOURCE {i}] URL: {s['url']} | Content: {s['content'][:2500]}" for i, s in enumerate(sources, 1)])
         
         try:
-            # Phase 1: Extraction
-            extract_prompt = f"Extract a bulleted Fact Sheet from sources to answer: '{query}'. Include source IDs in brackets.\n\nSOURCES:\n{context}"
+            # Phase 1: Quantitative Data & Fact Extraction
+            extract_prompt = f"""Extract a detailed Fact Sheet from sources to answer: '{query}'.
+Focus on:
+1. QUANTITATIVE DATA: Extract all relevant numbers, percentages, and financial figures.
+2. METHODOLOGIES: For scientific claims, specify the methodology used.
+3. KEY FINDINGS: Direct answers to the research query.
+
+Include source IDs in brackets [i].
+
+SOURCES:
+{context}"""
             extract_resp = await self.llm.chat.completions.create(model=self.model, messages=[{"role": "user", "content": extract_prompt}], temperature=0.0)
             fact_sheet = extract_resp.choices[0].message.content
 
-            # Phase 2: Synthesis
-            synth_prompt = f"Write a research report based ONLY on this Fact Sheet. Maintain citations [1], [2].\n\nFACT SHEET:\n{fact_sheet}"
+            # Phase 2: Contradiction & Source Critique Analysis
+            critique_prompt = f"""Analyze the following Fact Sheet for contradictions or conflicting data points between different sources.
+If Source [A] says X and Source [B] says Y, highlight this. Evaluate which source is more authoritative if possible.
+
+FACT SHEET:
+{fact_sheet}
+
+Output a brief 'Audit Note' highlighting any data conflicts or source quality concerns."""
+            critique_resp = await self.llm.chat.completions.create(model=self.fast_model, messages=[{"role": "user", "content": critique_prompt}], temperature=0.1)
+            audit_note = critique_resp.choices[0].message.content
+
+            # Phase 3: Narrative Construction
+            synth_prompt = f"""Write a professional research report based on the Fact Sheet and Audit Note.
+Structure:
+# Executive Summary
+# Detailed Findings (including tables for quantitative data)
+# Contradictions & Uncertainties (from Audit Note)
+# Methodology & Source Review
+# Conclusion
+
+Maintain strict citations [1], [2]. Use Markdown tables for data.
+
+FACT SHEET:
+{fact_sheet}
+
+AUDIT NOTE:
+{audit_note}"""
             synth_resp = await self.llm.chat.completions.create(model=self.model, messages=[{"role": "user", "content": synth_prompt}], temperature=0.3)
             return synth_resp.choices[0].message.content
         except Exception as e:
@@ -281,7 +397,34 @@ RESULTS:
                         new_sources.append(res)
             
             if new_sources:
-                storage_tasks = [self.store_knowledge(s["content"], {"url": s["url"], "title": s["title"], "query": s["query"]}, workspace_id) for s in new_sources]
+                # Source Critique
+                critiqued_sources = await self.critique_sources(query, new_sources)
+
+                # Recursive Deep Dive into high-value sources
+                urls_to_run = []
+                tasks_to_run = []
+                for s in critiqued_sources:
+                    if s.get("links") and iteration < max_iterations - 1:
+                        # Pick top 2 internal links to explore
+                        for link in s["links"][:2]:
+                            if link not in all_found_urls:
+                                all_found_urls.add(link)
+                                urls_to_run.append(link)
+                                tasks_to_run.append(self._scrape_url(link))
+
+                if tasks_to_run:
+                    recursive_results = await asyncio.gather(*tasks_to_run)
+                    for url, r in zip(urls_to_run, recursive_results):
+                        if r.get("content"):
+                             critiqued_sources.append({
+                                 "url": url,
+                                 "title": f"Sub-page of {urlparse(url).netloc}",
+                                 "content": r["content"],
+                                 "query": query,
+                                 "is_recursive": True
+                             })
+
+                storage_tasks = [self.store_knowledge(s["content"], {"url": s["url"], "title": s["title"], "query": s["query"]}, workspace_id) for s in critiqued_sources]
                 await asyncio.gather(*storage_tasks)
 
             # Check if we have enough info via Graph Search
